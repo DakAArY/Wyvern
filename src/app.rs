@@ -50,6 +50,8 @@ pub struct ContextMenu {
 pub enum DragTarget {
     Tree,
     Terminal,
+    /// Selección con el ratón en el panel de terminal indicado.
+    TermSelect(usize),
     /// Camino hasta la división (false = primer hijo), su dirección y su área total.
     Split(Vec<bool>, Direction, Rect),
 }
@@ -304,9 +306,13 @@ pub struct App {
     pub pending_inlay_hints_ids: Vec<(usize, u64, String)>,
     /// Tareas en curso por (servidor, token), en orden de inicio: la barra muestra la última.
     pub lsp_progress: Vec<(usize, NumberOrString, LspProgress)>,
-    pub terminal: Option<Terminal>,
+    /// Paneles de terminal, de izquierda a derecha.
+    pub terminals: Vec<Terminal>,
+    pub active_term: usize,
     pub show_terminal: bool,
     pub terminal_area: Option<Rect>,
+    /// Área interior de cada panel en el último frame, para el ratón.
+    pub term_panes: Vec<Rect>,
     pub term_tx: mpsc::Sender<()>,
     pub term_rx: mpsc::Receiver<()>,
     // Estado para interpolación fluida de UI y cursores (Vuelo visual)
@@ -406,9 +412,11 @@ impl App {
             inlay_hints: HashMap::new(),
             pending_inlay_hints_ids: Vec::new(),
             lsp_progress: Vec::new(),
-            terminal: None,
+            terminals: Vec::new(),
+            active_term: 0,
             show_terminal: false,
             terminal_area: None,
+            term_panes: Vec::new(),
             term_tx,
             term_rx,
             visual_cursor_x: -1.0,
@@ -457,7 +465,7 @@ impl App {
             (self.show_help, &mut self.help_spawn_progress, 35.0),
             (self.show_tree, &mut self.tree_spawn_progress, 35.0),
             (self.context_menu.is_some(), &mut self.menu_spawn_progress, 40.0),
-            (self.show_terminal && self.terminal.is_some(), &mut self.term_spawn_progress, 30.0),
+            (self.show_terminal && !self.terminals.is_empty(), &mut self.term_spawn_progress, 30.0),
         ];
         for (visible, progress, speed) in targets {
             let target = if visible { 1.0 } else { 0.0 };
@@ -482,7 +490,7 @@ impl App {
             || pending(self.show_help, self.help_spawn_progress)
             || pending(self.show_tree, self.tree_spawn_progress)
             || pending(self.context_menu.is_some(), self.menu_spawn_progress)
-            || pending(self.show_terminal && self.terminal.is_some(), self.term_spawn_progress)
+            || pending(self.show_terminal && !self.terminals.is_empty(), self.term_spawn_progress)
     }
 
     pub fn default_keybindings() -> HashMap<KeyCombo, Action> {
@@ -587,28 +595,70 @@ impl App {
             self.focus = self.editor_focus();
             return;
         }
-        if self.terminal.is_none() {
-            match Terminal::spawn(&self.working_dir, 10, 80, self.term_tx.clone()) {
-                Ok(t) => self.terminal = Some(t),
-                Err(e) => {
-                    self.status_msg = Some(format!("No se pudo abrir la terminal: {}", e));
-                    return;
-                }
-            }
+        if self.terminals.is_empty() {
+            self.new_terminal();
+        } else {
+            self.show_terminal = true;
+            self.focus = Focus::Terminal;
         }
-
-        self.show_terminal = true;
-        self.focus = Focus::Terminal;
     }
 
-    pub fn poll_terminal(&mut self) -> bool {
-        let mut changed = self.term_rx.try_iter().count() > 0;
-        if self.terminal.as_mut().is_some_and(|t| t.has_exited()) {
-            self.terminal = None;
+    /// Abre un panel nuevo a la derecha y lo enfoca.
+    pub fn new_terminal(&mut self) {
+        match Terminal::spawn(&self.working_dir, 10, 80, self.term_tx.clone()) {
+            Ok(t) => {
+                self.terminals.push(t);
+                self.active_term = self.terminals.len() - 1;
+                self.show_terminal = true;
+                self.focus = Focus::Terminal;
+            }
+            Err(e) => self.status_msg = Some(format!("No se pudo abrir la terminal: {}", e)),
+        }
+    }
+
+    /// Cierra el panel activo (soltarlo mata la shell); sin paneles se oculta el área.
+    pub fn close_terminal(&mut self) {
+        if self.active_term < self.terminals.len() {
+            self.terminals.remove(self.active_term);
+        }
+        self.after_terminals_removed();
+    }
+
+    pub fn cycle_terminal(&mut self, forward: bool) {
+        let n = self.terminals.len();
+        if n > 0 {
+            self.active_term = if forward { (self.active_term + 1) % n } else { (self.active_term + n - 1) % n };
+        }
+    }
+
+    fn after_terminals_removed(&mut self) {
+        self.active_term = self.active_term.min(self.terminals.len().saturating_sub(1));
+        if self.terminals.is_empty() {
             self.show_terminal = false;
             if self.focus == Focus::Terminal {
                 self.focus = self.editor_focus();
             }
+        }
+    }
+
+    pub fn active_terminal(&self) -> Option<&Terminal> {
+        self.terminals.get(self.active_term)
+    }
+
+    pub fn poll_terminal(&mut self) -> bool {
+        let mut changed = self.term_rx.try_iter().count() > 0;
+        let before = self.terminals.len();
+        let active = self.active_term;
+        let mut i = 0;
+        // Si cae un panel a la izquierda del activo, el foco sigue en la misma shell.
+        self.terminals.retain_mut(|t| {
+            let dead = t.has_exited();
+            if dead && i < active { self.active_term -= 1; }
+            i += 1;
+            !dead
+        });
+        if self.terminals.len() != before {
+            self.after_terminals_removed();
             changed = true;
         }
         changed

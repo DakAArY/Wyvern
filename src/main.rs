@@ -32,6 +32,8 @@ fn main() -> io::Result<()> {
         let _ = stdout().execute(LeaveAlternateScreen);
         let _ = stdout().execute(DisableMouseCapture);
         let _ = stdout().execute(DisableBracketedPaste);
+        // El cursor se dibuja a mano y el de la terminal queda oculto: hay que devolverlo.
+        let _ = stdout().execute(crossterm::cursor::Show);
         eprintln!("{}", info);
     }));
 
@@ -145,7 +147,7 @@ fn run_app(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
                         p.input.push_str(&text);
                         app.update_prompt_search();
                     } else if app.focus == Focus::Terminal {
-                        if let Some(t) = &app.terminal { t.paste(&text); }
+                        if let Some(t) = app.active_terminal() { t.paste(&text); }
                     } else {
                         paste_text(app, &text);
                     }
@@ -194,7 +196,15 @@ fn handle_mouse_event(app: &mut App, event: MouseEvent, term_width: u16) {
     if let Some(target) = app.drag.clone() {
         match event.kind {
             MouseEventKind::Drag(MouseButton::Left) => return resize_drag(app, &target, x, y, term_width),
-            MouseEventKind::Up(_) => return app.drag = None,
+            MouseEventKind::Up(_) => {
+                // Igual que muchas terminales: al soltar, lo seleccionado ya está en el portapapeles.
+                if let DragTarget::TermSelect(i) = target
+                    && let Some(text) = app.terminals.get(i).and_then(|t| t.selected_text())
+                {
+                    app.copy_to_clipboard(text);
+                }
+                return app.drag = None;
+            }
             _ => app.drag = None,
         }
     }
@@ -204,12 +214,21 @@ fn handle_mouse_event(app: &mut App, event: MouseEvent, term_width: u16) {
         if on_tab.is_none() { return; }
     }
 
-    if let Some(r) = app.terminal_area.filter(|r| r.contains(Position { x, y })) {
-        let (col, row) = (x - r.x, y.saturating_sub(r.y + 1));
+    if app.terminal_area.is_some_and(|r| r.contains(Position { x, y })) {
+        // Los paneles van de izquierda a derecha: el primero que acaba tras `x` (incluye su borde izquierdo).
+        let Some(i) = app.term_panes.iter().position(|p| x < p.right()) else { return };
+        let (col, row) = term_cell(app.term_panes[i], x, y);
         match event.kind {
-            MouseEventKind::Down(MouseButton::Left) => app.focus = Focus::Terminal,
-            MouseEventKind::ScrollUp => if let Some(t) = &app.terminal { t.wheel(true, col, row) },
-            MouseEventKind::ScrollDown => if let Some(t) = &app.terminal { t.wheel(false, col, row) },
+            MouseEventKind::Down(MouseButton::Left) => {
+                app.focus = Focus::Terminal;
+                app.active_term = i;
+                app.drag = Some(DragTarget::TermSelect(i));
+                if let Some(t) = app.terminals.get_mut(i) { t.selection = Some(((row, col), (row, col))); }
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => if let Some(t) = app.terminals.get_mut(i) {
+                t.selection = None;
+                t.wheel(event.kind == MouseEventKind::ScrollUp, col, row);
+            },
             _ => {}
         }
         return;
@@ -350,6 +369,12 @@ fn resize_drag(app: &mut App, target: &DragTarget, x: u16, y: u16, term_width: u
             let total = (r.bottom() + 1) as f64;
             app.term_ratio = (r.bottom().saturating_sub(y) as f64 / total).clamp(0.1, 0.85);
         },
+        DragTarget::TermSelect(i) => if let (Some(&pane), Some(t)) = (app.term_panes.get(*i), app.terminals.get_mut(*i))
+            && let Some((anchor, _)) = t.selection
+        {
+            let (col, row) = term_cell(pane, x, y);
+            t.selection = Some((anchor, (row, col)));
+        },
         DragTarget::Split(path, dir, area) => if let Some(ratio) = app.layout.ratio_mut(path) {
             let (pos, start, len) = match dir {
                 Direction::Horizontal => (x, area.x, area.width),
@@ -403,9 +428,28 @@ fn handle_prompt_key(app: &mut App, key: KeyEvent) {
     }
 }
 
+/// (columna, fila) de la celda de un panel bajo el puntero; fuera del panel se pega al borde.
+fn term_cell(pane: Rect, x: u16, y: u16) -> (u16, u16) {
+    (x.clamp(pane.x, pane.right().saturating_sub(1)) - pane.x, y.clamp(pane.y, pane.bottom().saturating_sub(1)) - pane.y)
+}
+
 fn handle_terminal_key(app: &mut App, key: KeyEvent) {
-    let Some(t) = &app.terminal else { return; };
+    let alt = key.modifiers == KeyModifiers::ALT;
+    match key.code {
+        KeyCode::Char('n') if alt => return app.new_terminal(),
+        KeyCode::Char('w') if alt => return app.close_terminal(),
+        KeyCode::Left | KeyCode::Right if alt => return app.cycle_terminal(key.code == KeyCode::Right),
+        _ => {}
+    }
     let page = app.terminal_area.map_or(10, |r| r.height as isize / 2);
+    let Some(t) = app.terminals.get_mut(app.active_term) else { return };
+    // Con texto seleccionado Ctrl+C copia en vez de interrumpir, como en las terminales modernas.
+    let copy = key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
+    if copy && let Some(text) = t.selected_text() {
+        t.selection = None;
+        return app.copy_to_clipboard(text);
+    }
+    t.selection = None;
     match (key.code, key.modifiers.contains(KeyModifiers::SHIFT)) {
         (KeyCode::PageUp, true) => t.scroll(page),
         (KeyCode::PageDown, true) => t.scroll(-page),
@@ -860,7 +904,7 @@ mod tests {
         app.focus = Focus::Window(app.active_window);
         app.split_window(Direction::Horizontal);
         app.show_terminal = true;
-        app.terminal = Some(terminal::Terminal::spawn(Path::new("/"), 5, 40, std::sync::mpsc::channel().0).unwrap());
+        app.terminals.push(terminal::Terminal::spawn(Path::new("/"), 5, 40, std::sync::mpsc::channel().0).unwrap());
         app.term_spawn_progress = 1.0;
         draw(&mut app);
 
@@ -888,5 +932,51 @@ mod tests {
 
         // Soltar termina el arrastre: lo siguiente vuelve a seleccionar texto.
         assert!(app.drag.is_none());
+    }
+
+    #[test]
+    fn terminal_panes_open_focus_select_and_close() {
+        let mut app = App::new();
+        app.working_dir = PathBuf::from("/");
+        app.toggle_terminal();
+        app.term_spawn_progress = 1.0;
+        handle_terminal_key(&mut app, KeyEvent::new(KeyCode::Char('n'), KeyModifiers::ALT));
+        assert_eq!((app.terminals.len(), app.active_term), (2, 1));
+        draw(&mut app);
+        let (a, b) = (app.term_panes[0], app.term_panes[1]);
+        assert!(a.right() < b.x && a.y == b.y, "uno junto a otro: {a:?} {b:?}");
+
+        // Clic en el panel izquierdo lo enfoca; arrastrar fuera se pega al borde.
+        click(&mut app, MouseEventKind::Down(MouseButton::Left), a.x + 1, a.y);
+        assert_eq!(app.active_term, 0);
+        click(&mut app, MouseEventKind::Drag(MouseButton::Left), a.x + 3, 0);
+        assert_eq!(app.terminals[0].selection, Some(((0, 1), (0, 3))));
+        click(&mut app, MouseEventKind::Up(MouseButton::Left), a.x + 3, 0);
+        assert!(app.drag.is_none());
+
+        // Teclear quita la selección; Alt+→ cambia de panel y Alt+W lo cierra.
+        handle_terminal_key(&mut app, key(KeyCode::Char(' ')));
+        assert_eq!(app.terminals[0].selection, None);
+        handle_terminal_key(&mut app, KeyEvent::new(KeyCode::Right, KeyModifiers::ALT));
+        assert_eq!(app.active_term, 1);
+        handle_terminal_key(&mut app, KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT));
+        assert_eq!((app.terminals.len(), app.active_term), (1, 0));
+        handle_terminal_key(&mut app, KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT));
+        assert!(app.terminals.is_empty() && !app.show_terminal && app.focus != Focus::Terminal);
+    }
+
+    #[test]
+    fn ctrl_c_copies_terminal_selection_instead_of_interrupting() {
+        let mut app = App::new();
+        app.working_dir = PathBuf::from("/");
+        app.clipboard = None;
+        app.toggle_terminal();
+        let t = &mut app.terminals[0];
+        t.parser = std::sync::Arc::new(std::sync::Mutex::new(vt100::Parser::new_with_callbacks(3, 10, 0, Default::default())));
+        t.parser.lock().unwrap().process(b"hola");
+        t.selection = Some(((0, 0), (0, 3)));
+        handle_terminal_key(&mut app, KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(app.clipboard_fallback.as_deref(), Some("hola"));
+        assert_eq!(app.terminals[0].selection, None);
     }
 }

@@ -40,7 +40,7 @@ fn glyphs(style: UiStyle) -> &'static Glyphs {
 pub fn render(f: &mut Frame, app: &mut App) {
     f.render_widget(Block::default().style(Style::default().bg(app.theme.ui.background).fg(app.theme.ui.foreground)), f.area());
     // Se sigue dibujando mientras se cierra, hasta que la animación termina.
-    let term_height = if app.terminal.is_some() {
+    let term_height = if !app.terminals.is_empty() {
         let full = ((f.area().height as f64 * app.term_ratio).round() as u16).max(3);
         (full as f64 * app.term_spawn_progress).round() as u16
     } else {
@@ -80,6 +80,7 @@ pub fn render(f: &mut Frame, app: &mut App) {
     }
 
     app.terminal_area = None;
+    app.term_panes.clear();
     if term_height >= 2 {
         render_terminal(f, app, root_layout[1])
     }
@@ -117,27 +118,42 @@ fn render_settings(f: &mut Frame, app: &App) {
     f.render_stateful_widget(list, area, &mut state);
 }
 
+/// Cursor propio en vez del de la terminal anfitriona: invertir la celda contrasta
+/// con cualquier tema y con el texto de debajo, incluidos los colores `Reset`.
+fn draw_cursor(f: &mut Frame, pos: (u16, u16)) {
+    if let Some(cell) = f.buffer_mut().cell_mut(pos) {
+        cell.modifier.insert(Modifier::REVERSED);
+    }
+}
+
+/// Paneles de terminal uno junto a otro; el borde superior común sirve para redimensionar.
 fn render_terminal(f: &mut Frame, app: &mut App, area: Rect) {
-    let focused = app.focus == Focus::Terminal;
-    let block = Block::default()
-        .borders(Borders::TOP)
-        .border_type(glyphs(app.config.style).border)
-        .title(" Term (f4) ")
-        .border_style(Style::default().fg(if focused { app.theme.ui.border_focused } else { app.theme.ui.border }));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
     // Mientras se cierra sigue visible, pero ya no recibe clics.
     app.terminal_area = app.show_terminal.then_some(area);
-
-    let Some(term) = app.terminal.as_mut() else {return};
-    // Redimensionar el PTY en cada frame de la animación haría que la shell redibujase sin parar.
-    if app.term_spawn_progress >= 1.0 {
-        term.resize(inner.height, inner.width);
-    }
-    if let Some(pos) = crate::terminal::render(term, f.buffer_mut(), inner)
-        && focused
-    {
-        f.set_cursor_position(pos);
+    let n = app.terminals.len();
+    let panes = Layout::horizontal(vec![Constraint::Fill(1); n]).split(area);
+    let ui = &app.theme.ui;
+    let sel = Style::default().bg(ui.selection_bg).fg(ui.selection_fg);
+    for (i, (term, &pane)) in app.terminals.iter_mut().zip(panes.iter()).enumerate() {
+        let focused = app.focus == Focus::Terminal && i == app.active_term;
+        let title = if n == 1 { " Term (f4) ".to_string() } else { format!(" Term {} ", i + 1) };
+        let block = Block::default()
+            .borders(if i == 0 { Borders::TOP } else { Borders::TOP | Borders::LEFT })
+            .border_type(glyphs(app.config.style).border)
+            .title(title)
+            .border_style(Style::default().fg(if focused { ui.border_focused } else { ui.border }));
+        let inner = block.inner(pane);
+        f.render_widget(block, pane);
+        if app.show_terminal { app.term_panes.push(inner); }
+        // Redimensionar el PTY en cada frame de la animación haría que la shell redibujase sin parar.
+        if app.term_spawn_progress >= 1.0 {
+            term.resize(inner.height, inner.width);
+        }
+        if let Some(pos) = crate::terminal::render(term, f.buffer_mut(), inner, sel)
+            && focused
+        {
+            draw_cursor(f, pos);
+        }
     }
 }
 
@@ -512,6 +528,15 @@ fn render_document(f: &mut Frame, app: &mut App, doc: &mut Document, buffer_id: 
         app.target_cursor_y = sf_y;
     }
 
+    // Antes que el popup de completado, para que este lo tape durante el deslizamiento.
+    let cursor_in_view = cursor_y >= doc.buffer.scroll_y && cursor_y < doc.buffer.scroll_y + view_height
+        && visual_cursor_x >= doc.buffer.scroll_x && visual_cursor_x < doc.buffer.scroll_x + view_width;
+    if cursor_in_view && selection_range.is_none() && content_area.width > 0 {
+        let safe_x = (app.visual_cursor_x.round() as u16).clamp(content_area.x, content_area.right() - 1);
+        let safe_y = (app.visual_cursor_y.round() as u16).clamp(text_area.y, text_area.bottom().saturating_sub(1));
+        draw_cursor(f, (safe_x, safe_y));
+    }
+
     if app.completions_spawn_progress > 0.0 {
         let comp_width = 85;
         let max_comp_height = app.completions.len().clamp(1, 10) as u16 + 2;
@@ -545,14 +570,6 @@ fn render_document(f: &mut Frame, app: &mut App, doc: &mut Document, buffer_id: 
         }
     }
 
-    // El cursor siempre se renderiza y sigue libre para interpolación
-    let cursor_in_view = cursor_y >= doc.buffer.scroll_y && cursor_y < doc.buffer.scroll_y + view_height
-        && visual_cursor_x >= doc.buffer.scroll_x && visual_cursor_x < doc.buffer.scroll_x + view_width;
-    if cursor_in_view && selection_range.is_none() && content_area.width > 0 {
-        let safe_x = (app.visual_cursor_x.round() as u16).clamp(content_area.x, content_area.right() - 1);
-        let safe_y = (app.visual_cursor_y.round() as u16).clamp(text_area.y, text_area.bottom().saturating_sub(1));
-        f.set_cursor_position((safe_x, safe_y));
-    }
 }
 
 /// Panel de documentación junto al popup: a la derecha si cabe, si no a la izquierda.
@@ -684,6 +701,9 @@ fn render_help(f: &mut Frame, app: &App) {
         Line::from(vec![Span::styled(" Ctrl + T       ", key), Span::raw("- Buscar texto en el proyecto (Fuzzy)")]),
         Line::from(vec![Span::styled(" F3             ", key), Span::raw("- Saltar a la siguiente coincidencia de texto")]),
         Line::from(vec![Span::styled(" F4             ", key), Span::raw("- Abrir / enfocar / ocultar la terminal")]),
+        Line::from(vec![Span::styled(" Alt + N / W    ", key), Span::raw("- Terminal: nuevo panel / cerrar panel")]),
+        Line::from(vec![Span::styled(" Alt + ← / →    ", key), Span::raw("- Terminal: panel anterior / siguiente")]),
+        Line::from(vec![Span::styled(" Arrastrar      ", key), Span::raw("- Terminal: seleccionar (Ctrl + C copia)")]),
         Line::from(vec![Span::styled(" F5             ", key), Span::raw("- Cambiar de tema (themes/*.json)")]),
         Line::from(vec![Span::styled(" F6             ", key), Span::raw("- Ajustes: tema y estilo (fino/grueso)")]),
         Line::from(""),
@@ -1171,7 +1191,12 @@ mod tests {
 
         // El cursor en EOL queda justo tras `)`, no detrás de la pista de fin de línea.
         let col = l0[..l0.find(expected).unwrap()].chars().count() + expected.find(") Command").unwrap() + 1;
-        assert_eq!(term.get_cursor_position().unwrap().x as usize, col);
+        // Cursor propio: la única celda invertida; el de la terminal queda oculto.
+        let buf = term.backend().buffer();
+        let rev: Vec<_> = buf.content.iter().enumerate().filter(|(_, c)| c.modifier.contains(Modifier::REVERSED))
+            .map(|(i, _)| buf.pos_of(i)).collect();
+        assert_eq!(rev, vec![(col as u16, 1)]);
+        assert!(term.get_cursor_position().is_ok() && !term.backend().cursor_visible(), "no toma el cursor de la terminal");
     }
 
     #[test]
