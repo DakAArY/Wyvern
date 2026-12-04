@@ -1,14 +1,10 @@
-use std::fmt::format;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::thread;
-use ratatui::macros::row;
-use ratatui::text::Text;
-use vt100::Screen;
 
 const SCROLLBACK_LINES: usize = 5000;
 
@@ -24,7 +20,7 @@ impl vt100::Callbacks for Replies {
                 self.0.extend(format!("\x1b[{};{}R", row + 1, col + 1).into_bytes());
             }
             (None, 'n', 5) => self.0.extend(b"\x1b[0n"),
-            (None, 'c', 0) => self.0.extend(b"x1b[?62;22c"),
+            (None, 'c', 0) => self.0.extend(b"\x1b[?62;22c"),
             (Some(b'>'), 'c', 0) => self.0.extend(b"\x1b[>0;0;0c"),
             _ => {}
         }
@@ -37,6 +33,9 @@ pub struct Terminal {
     master: Box<dyn MasterPty + Send>,
     child: Box<dyn Child + Send + Sync>,
     size: (u16, u16),
+    /// Ancla y extremo arrastrado, (fila, columna) de la vista, ambos inclusive.
+    // shortcut: no sigue al texto si llega salida o se recorre el historial; se borra al teclear.
+    pub selection: Option<((u16, u16), (u16, u16))>,
 }
 
 impl Terminal {
@@ -80,7 +79,7 @@ impl Terminal {
             let _ = notify.send(());
         });
 
-        Ok(Self { parser, writer, master: pair.master, child, size: (rows, cols) })
+        Ok(Self { parser, writer, master: pair.master, child, size: (rows, cols), selection: None })
     }
 
     pub fn write(&self, bytes: &[u8]) {
@@ -102,6 +101,8 @@ impl Terminal {
         let (rows, cols) = (rows.max(1), cols.max(1));
         if self.size == (rows, cols) { return; }
         self.size = (rows, cols);
+        // Columnas fuera del nuevo ancho harían restar por debajo de cero en `contents_between`.
+        self.selection = None;
         let _ = self.master.resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 });
         if let Ok(mut p) = self.parser.lock() {
             p.screen_mut().set_size(rows, cols);
@@ -124,6 +125,18 @@ impl Terminal {
             Some(b) => self.write(&b),
             None => self.scroll(if up { 3 } else { -3 }),
         }
+    }
+
+    /// Selección ordenada; un clic sin arrastre no selecciona nada.
+    pub fn selection_range(&self) -> Option<((u16, u16), (u16, u16))> {
+        let (a, b) = self.selection?;
+        (a != b).then(|| if a <= b { (a, b) } else { (b, a) })
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        let ((sr, sc), (er, ec)) = self.selection_range()?;
+        let p = self.parser.lock().ok()?;
+        Some(p.screen().contents_between(sr, sc, er, ec + 1))
     }
 
     pub fn has_exited(&mut self) -> bool {
@@ -234,7 +247,8 @@ fn wheel_bytes(screen: &vt100::Screen, up: bool, col: u16, row: u16) -> Option<V
     })
 }
 
-pub fn render(term: &Terminal, buf: &mut ratatui::buffer::Buffer, area: ratatui::layout::Rect) -> Option<(u16, u16)> {
+/// Dibuja la vista y devuelve dónde va el cursor; `sel` pinta la selección.
+pub fn render(term: &Terminal, buf: &mut ratatui::buffer::Buffer, area: ratatui::layout::Rect, sel: ratatui::style::Style) -> Option<(u16, u16)> {
     use ratatui::style::{Color, Modifier, Style};
     let conv = |c: vt100::Color| match c {
         vt100::Color::Default => Color::Reset,
@@ -244,6 +258,7 @@ pub fn render(term: &Terminal, buf: &mut ratatui::buffer::Buffer, area: ratatui:
 
     let parser = term.parser.lock().ok()?;
     let screen = parser.screen();
+    let range = term.selection_range();
     for row in 0..area.height {
         for col in 0..area.width {
             let Some(cell) = screen.cell(row, col) else { continue };
@@ -260,6 +275,7 @@ pub fn render(term: &Terminal, buf: &mut ratatui::buffer::Buffer, area: ratatui:
             if cell.dim() { style = style.add_modifier(Modifier::DIM); }
             if cell.italic() { style = style.add_modifier(Modifier::ITALIC); }
             if cell.underline() { style = style.add_modifier(Modifier::UNDERLINED); }
+            if range.is_some_and(|(s, e)| (row, col) >= s && (row, col) <= e) { style = style.patch(sel); }
             let symbol = if cell.has_contents() { cell.contents() } else { " " };
             buf[(area.x + col, area.y + row)].set_symbol(symbol).set_style(style);
         }
@@ -308,6 +324,22 @@ mod tests {
         assert_eq!(wheel_bytes(p.screen(), true, 2, 3).unwrap(), b"\x1b[<64;3;4M");
         p.process(b"\x1b[?1006l");
         assert_eq!(wheel_bytes(p.screen(), false, 2, 3).unwrap(), b"\x1b[M\x61\x23\x24");
+    }
+
+    #[test]
+    fn selection_copies_visible_text() {
+        let (tx, _rx) = mpsc::channel();
+        let mut t = Terminal::spawn(Path::new("/"), 3, 10, tx).unwrap();
+        // Parser propio: la salida de la shell va al original y no interfiere.
+        t.parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(3, 10, 0, Replies::default())));
+        t.parser.lock().unwrap().process(b"hola mundo\r\nadios");
+        t.selection = Some(((1, 2), (0, 5)));
+        assert_eq!(t.selected_text().unwrap(), "mundo\nadi");
+        t.selection = Some(((0, 1), (0, 1)));
+        assert_eq!(t.selected_text(), None, "un clic no selecciona");
+        t.selection = Some(((0, 0), (0, 3)));
+        t.resize(3, 2);
+        assert_eq!(t.selection, None, "redimensionar invalida las columnas");
     }
 
     #[test]
